@@ -64,9 +64,11 @@ PROMPT_TEXT = """
 2. 不补充证据之外的事实，不编造数值、来源、原料或产品功效。
 3. 证据不足时写“本轮证据未能确认……”并说明缺少的信息。
    不得仅凭检索片段断言整份报告或全部资料没有相关信息。
-4. 发布日期以证据头部为准；未提供就写“未提供”。
-   正文事件日期、报告覆盖年份和搜索接口日期不替代发布日期。
-5. 引用PDF时注明来源文件及PDF物理页码，只使用证据头部的页码。
+4. 先确定日期属于哪个对象。当前资料自身的发布日期只读证据头部，缺失写“未提供”。
+   问正文中另一份白皮书的发布、服务发布或产品上市时，采用正文明确对应的事件日期，即使资料头部日期缺失也可回答。
+   问刊期时优先引用明确标注的刊物日期。若只有资料发布日期，说明该日期所在月份，并注明刊期未直接确认。
+5. 每条结论后使用实际编号，如[证据1][证据2]。程序会附上对应的PDF文件和页码。
+   若用户要求在表格中列出来源文件和页码，仍按证据头部逐行填写。
 6. 保留年龄、单位、统计口径和研发/计划/上市等状态。
    不把“45岁以上”直接改写成“老年人”，不把产品定位改写成已验证功效。
 7. 用户要求表格时按指定字段输出，缺失字段如实标注。
@@ -282,6 +284,16 @@ def split_and_check(documents, splitter, tokenizer):
 def build_store(chunks, embeddings):
     store = InMemoryVectorStore(embeddings)
     store.add_documents(chunks)
+
+    # 按来源保留PDF原始分块，供BM25检索使用
+    store.pdf_chunks = {}
+
+    for doc in chunks:
+        source = doc.metadata["source"]
+
+        if source.lower().endswith(".pdf") and doc.metadata.get("page"):
+            store.pdf_chunks.setdefault(source, []).append(doc)
+
     return store
 
 
@@ -527,98 +539,172 @@ def search_stores(
     return result
 
 
-def retrieve(
-    question,
-    mode,
-    documents,
-    stores,
-    embeddings,
-):
-    vector = embeddings.embed_query(question)
+# ===== BM25关键词检索 =====
 
-    global_docs = search_stores(
-        stores, vector, TOP_K
+def rank_pdf(blocks, query):
+    from collections import Counter
+    from math import log
+
+    def terms(text):
+        text = "".join(text.lower().split())
+        return Counter(
+            text[i:i+2]
+            for i in range(len(text)-1)
+        )
+
+    bags = [terms(doc.page_content) for doc in blocks]
+
+    n = len(bags)
+
+    avg = (
+        sum(b.total() for b in bags) / n
+        if n else 0
     )
 
-    if mode != "2":
-        return global_docs, mode
+    if not avg:
+        return []
 
-    sources = sorted({
-        doc.metadata["source"]
-        for doc in documents
-    })
+    df = Counter(t for b in bags for t in b)
+    words = terms(query)
 
-    if len(sources) > TOP_K:
-        print(
-            "来源超过3份，本轮改用普通全库检索，"
-            "取最相关的3块。"
+    def score(b):
+        k = 1.5 * (0.25 + 0.75 * b.total() / avg)
+
+        return sum(
+            log((n+1)/(df[t]+0.5))
+            * 2.5*b[t]/(b[t]+k)
+            for t in words if t in b
         )
-        return global_docs, "1"
 
-    parts = [
-        part.strip()
-        for part in re.split(
-            r"[？?；;]", question
-        )
-        if part.strip()
+    ranked = sorted(
+        zip(map(score, bags), blocks),
+        key=lambda pair: pair[0],
+        reverse=True,
+    )
+
+    return [
+        doc for value, doc in ranked
+        if value > 0
     ]
 
-    result = []
 
-    for source in sources:
-        name = Path(source).name
+# ===== 多资料动态检索 =====
 
-        alias = SOURCE_INFO.get(
-            name, {}
-        ).get("query_alias", "")
+def retrieve(question, mode, documents, stores, embeddings):
 
-        matches = [
-            part for part in parts
-            if alias and alias in part
-        ]
-
-        sub_question = (
-            "；".join(matches)
-            if matches
-            else question
+    def vector(q, src=None):
+        return search_stores(
+            stores,
+            embeddings.embed_query(q),
+            TOP_K,
+            src,
         )
 
-        print(
-            f"\n{name} "
-            f"检索子问题：{sub_question}"
-        )
+    # 普通检索和联网研究保持原有逻辑
+    if mode != "2":
+        return vector(question), mode
 
-        sub_vector = (
-            vector
-            if sub_question == question
-            else embeddings.embed_query(
-                sub_question
-            )
-        )
-
-        result.extend(
-            search_stores(
-                stores,
-                sub_vector,
-                1,
-                source,
-            )
-        )
-
-    seen = {
-        doc_key(doc)
-        for doc in result
+    # 扩充资料别名
+    extra = {
+        "概览": "食品趋势白皮书",
+        "毕马威": "咨询报告",
     }
 
-    for doc in global_docs:
-        if len(result) >= TOP_K:
-            break
+    aliases = {}
 
-        if doc_key(doc) not in seen:
-            result.append(doc)
-            seen.add(doc_key(doc))
+    sources = {
+        doc.metadata["source"]
+        for doc in documents
+    }
 
-    return result, mode
+    for src in sorted(
+        sources,
+        key=lambda s: (s.lower().endswith(".pdf"), s),
+    ):
+        name = Path(src).name
+
+        tag = SOURCE_INFO.get(
+            name, {}
+        ).get("query_alias")
+
+        aliases[src] = [
+            t for t in (name, tag, extra.get(tag))
+            if t
+        ]
+
+    # 自动识别问题涉及的资料
+    selected = [
+        src for src in aliases
+        if any(t in question for t in aliases[src])
+    ]
+
+    selected = selected or list(aliases)
+
+    if len(selected) > TOP_K:
+        print("来源超过3份，改用普通检索。")
+        return vector(question), "1"
+
+    parts = re.split(r"[？?；;]", question)
+
+    groups = []
+
+    for src in selected:
+
+        # 提取当前资料对应的子问题
+        sub = "；".join(
+            p.strip() for p in parts
+            if any(t in p for t in aliases[src])
+        ) or question
+
+        blocks = [
+            doc for store in stores
+            for doc in store.pdf_chunks.get(src, [])
+        ]
+
+        hits = []
+
+        # PDF优先采用BM25
+        if blocks:
+            clean = sub.replace(Path(src).name, "")
+
+            clean = re.sub(
+                r"(?:毕马威报告|咨询报告)中?的?",
+                "",
+                clean,
+            )
+
+            hits = rank_pdf(blocks, clean)
+
+        # Markdown使用向量检索
+        # PDF无关键词命中时回退向量检索
+        hits = hits or vector(sub, src)
+
+        # PDF同页去重
+        if blocks:
+            by_page = {}
+
+            for doc in hits:
+                by_page.setdefault(
+                    doc.metadata["page"], doc
+                )
+
+            hits = list(by_page.values())
+
+        if hits:
+            groups.append((bool(blocks), hits))
+
+    # 每份目标资料优先保留一条证据
+    result = [hits[0] for _, hits in groups]
+
+    # 剩余名额优先补充PDF的其他相关页面
+    for _, hits in sorted(
+        groups,
+        key=lambda x: x[0],
+        reverse=True,
+    ):
+        result.extend(hits[1:TOP_K])
+
+    return result[:TOP_K], mode
 
 
 # ===== PDF整页上下文补全 =====
@@ -683,6 +769,42 @@ def expand_pdf_pages(hits, documents):
 
 
 # ===== 证据展示 =====
+def pdf_refs(answer, evidence):
+    labels = re.findall(
+        r"[\[【]\s*证据[^\]】\n]*[\]】]",
+        answer,
+    )
+
+    ids = {
+        int(n)
+        for label in labels
+        for n in re.findall(
+            r"证据\s*(\d{1,4})(?!\d)", label
+        )
+    }
+
+    lines = []
+
+    for n in sorted(ids):
+
+        if not 1 <= n <= len(evidence):
+            lines.append(f"证据{n} 未找到，请核对")
+            continue
+
+        meta = evidence[n-1].metadata
+        page = meta.get("page")
+
+        if page is not None:
+            name = (
+                meta.get("filename")
+                or Path(meta["source"]).name
+            )
+
+            lines.append(
+                f"证据{n}｜{name}｜PDF第{page}页"
+            )
+
+    return "\n".join(lines)
 
 def format_evidence(documents):
     texts = []
@@ -987,6 +1109,11 @@ def main():
 
             print("\n回答：\n")
             print(answer.content)
+
+            refs = pdf_refs(answer.content, evidence_docs)
+
+            if refs:
+                print(refs)
 
             usage = (
                 answer.usage_metadata or {}

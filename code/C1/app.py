@@ -725,6 +725,14 @@ if result is not None:
     )
     st.markdown(result["answer"])
 
+    refs = rag.pdf_refs(
+        result["answer"],
+        result["evidence"]
+    )
+
+    if refs:
+        st.text(refs)
+
     if (
         result["requested_mode"] == "2"
         and result["mode"] == "1"
